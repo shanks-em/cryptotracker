@@ -1,0 +1,8 @@
+{
+  "/(auth)/register/page": "app/(auth)/register/page.js",
+  "/(app)/dashboard/page": "app/(app)/dashboard/page.js",
+  "/(app)/portfolio/new/page": "app/(app)/portfolio/new/page.js",
+  "/(app)/portfolio/[id]/page": "app/(app)/portfolio/[id]/page.js",
+  "/(app)/portfolio/page": "app/(app)/portfolio/page.js",
+  "/(app)/transactions/page": "app/(app)/transactions/page.js"
+}

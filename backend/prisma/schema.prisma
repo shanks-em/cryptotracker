@@ -1,0 +1,295 @@
+// =============================================================================
+// CryptoTracker — Prisma Schema
+// PostgreSQL · Prisma ORM
+// =============================================================================
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// =============================================================================
+// ENUMS
+// =============================================================================
+
+enum PortfolioType {
+  MANUAL    // Transactions saisies manuellement
+  EXCHANGE  // Connecté via API exchange (read-only)
+  WALLET    // Adresse blockchain on-chain (read-only)
+}
+
+enum TransactionType {
+  BUY
+  SELL
+  TRANSFER_IN   // Réception externe
+  TRANSFER_OUT  // Envoi externe
+  REWARD        // Staking, airdrop, etc.
+  FEE           // Frais autonomes
+}
+
+enum ExchangeName {
+  BINANCE
+  KUCOIN
+  KRAKEN
+  COINBASE
+}
+
+enum BlockchainNetwork {
+  ETHEREUM
+  BSC
+  POLYGON
+  SOLANA
+  BITCOIN
+}
+
+// =============================================================================
+// USER
+// =============================================================================
+
+model User {
+  id        String   @id @default(cuid())
+  email     String   @unique
+  username  String   @unique
+  /// Mot de passe hashé bcrypt — jamais stocké en clair
+  password  String
+  /// Devise d'affichage préférée
+  currency  String   @default("USD")
+  timezone  String   @default("UTC")
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  portfolios    Portfolio[]
+  refreshTokens RefreshToken[]
+
+  @@index([email])
+  @@map("users")
+}
+
+// =============================================================================
+// REFRESH TOKEN — Pattern de rotation JWT
+// =============================================================================
+
+model RefreshToken {
+  id        String   @id @default(cuid())
+  token     String   @unique
+  userId    String
+  expiresAt DateTime
+  /// Révoqué lors de la rotation (refresh token rotation pattern)
+  revoked   Boolean  @default(false)
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([token])
+  @@index([userId])
+  @@map("refresh_tokens")
+}
+
+// =============================================================================
+// PORTFOLIO
+// =============================================================================
+
+model Portfolio {
+  id          String        @id @default(cuid())
+  userId      String
+  name        String
+  description String?
+  type        PortfolioType
+  color       String        @default("#3B82F6")
+  isArchived  Boolean       @default(false)
+  createdAt   DateTime      @default(now())
+  updatedAt   DateTime      @updatedAt
+
+  user               User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+  assets             PortfolioAsset[]
+  transactions       Transaction[]
+  exchangeConnection ExchangeConnection?
+  walletConnection   WalletConnection?
+  snapshots          PortfolioSnapshot[]
+
+  @@index([userId])
+  @@map("portfolios")
+}
+
+// =============================================================================
+// EXCHANGE CONNECTION
+// Clés API chiffrées AES-256-GCM — jamais en clair en base
+// =============================================================================
+
+model ExchangeConnection {
+  id          String       @id @default(cuid())
+  portfolioId String       @unique
+  exchange    ExchangeName
+
+  apiKeyEncrypted     String   // Clé API chiffrée AES-256-GCM
+  apiSecretEncrypted  String   // Secret API chiffré
+  iv                  String   // Vecteur d'initialisation (stocké avec les données)
+  passphraseEncrypted String?  // Requis par KuCoin uniquement
+
+  isActive   Boolean   @default(true)
+  lastSyncAt DateTime?
+  syncError  String?   // Dernière erreur de sync (debug)
+  createdAt  DateTime  @default(now())
+  updatedAt  DateTime  @updatedAt
+
+  portfolio Portfolio @relation(fields: [portfolioId], references: [id], onDelete: Cascade)
+
+  @@map("exchange_connections")
+}
+
+// =============================================================================
+// WALLET CONNECTION
+// Adresse publique uniquement — AUCUNE clé privée
+// =============================================================================
+
+model WalletConnection {
+  id          String            @id @default(cuid())
+  portfolioId String            @unique
+  network     BlockchainNetwork
+  address     String            // Adresse publique (ex: 0x...)
+  label       String?
+  isActive    Boolean           @default(true)
+  lastSyncAt  DateTime?
+  createdAt   DateTime          @default(now())
+  updatedAt   DateTime          @updatedAt
+
+  portfolio Portfolio @relation(fields: [portfolioId], references: [id], onDelete: Cascade)
+
+  @@index([address])
+  @@map("wallet_connections")
+}
+
+// =============================================================================
+// ASSET — Catalogue global (alimenté par CoinGecko)
+// =============================================================================
+
+model Asset {
+  id          String   @id @default(cuid())
+  coingeckoId String   @unique  // ex: "bitcoin", "ethereum"
+  symbol      String            // ex: "BTC", "ETH"
+  name        String            // ex: "Bitcoin"
+  iconUrl     String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  portfolioAssets PortfolioAsset[]
+  transactions    Transaction[]
+  priceHistory    PriceHistory[]
+  currentPrice    CurrentPrice?
+
+  @@index([symbol])
+  @@index([coingeckoId])
+  @@map("assets")
+}
+
+// =============================================================================
+// PORTFOLIO ASSET — Position actuelle d'un asset dans un portfolio
+// Cache recalculé à chaque transaction
+// =============================================================================
+
+model PortfolioAsset {
+  id           String   @id @default(cuid())
+  portfolioId  String
+  assetId      String
+  quantity     Decimal  @db.Decimal(36, 18)  // Quantité détenue
+  avgCostBasis Decimal  @db.Decimal(36, 8)   // Coût moyen pondéré (USD)
+  realizedPnl  Decimal  @db.Decimal(36, 8) @default(0)  // PnL réalisé cumulé
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  portfolio Portfolio @relation(fields: [portfolioId], references: [id], onDelete: Cascade)
+  asset     Asset     @relation(fields: [assetId], references: [id])
+
+  @@unique([portfolioId, assetId])
+  @@index([portfolioId])
+  @@map("portfolio_assets")
+}
+
+// =============================================================================
+// TRANSACTION — Cœur du système
+// =============================================================================
+
+model Transaction {
+  id          String          @id @default(cuid())
+  portfolioId String
+  assetId     String
+  type        TransactionType
+
+  quantity   Decimal  @db.Decimal(36, 18)          // Quantité échangée
+  priceUsd   Decimal  @db.Decimal(36, 8)            // Prix unitaire en USD
+  totalValue Decimal  @db.Decimal(36, 8)            // quantity × priceUsd
+  feeUsd     Decimal  @db.Decimal(36, 8) @default(0) // Frais en USD
+  feeAssetId String?                                 // Asset des frais (ex: BNB)
+
+  notes      String?
+  txHash     String?   // Hash blockchain
+  executedAt DateTime  // Date réelle de la transaction
+  createdAt  DateTime  @default(now())
+  updatedAt  DateTime  @updatedAt
+
+  portfolio Portfolio @relation(fields: [portfolioId], references: [id], onDelete: Cascade)
+  asset     Asset     @relation(fields: [assetId], references: [id])
+
+  @@index([portfolioId])
+  @@index([assetId])
+  @@index([executedAt])
+  @@index([type])
+  @@map("transactions")
+}
+
+// =============================================================================
+// CURRENT PRICE — Prix actuel (refresh toutes les 5min par le scheduler)
+// =============================================================================
+
+model CurrentPrice {
+  id             String   @id @default(cuid())
+  assetId        String   @unique
+  priceUsd       Decimal  @db.Decimal(36, 8)
+  priceChange24h Decimal  @db.Decimal(10, 4)   // % variation 24h
+  marketCap      Decimal? @db.Decimal(36, 2)
+  volume24h      Decimal? @db.Decimal(36, 2)
+  updatedAt      DateTime @updatedAt
+
+  asset Asset @relation(fields: [assetId], references: [id])
+
+  @@map("current_prices")
+}
+
+// =============================================================================
+// PRICE HISTORY — Historique pour les graphiques
+// =============================================================================
+
+model PriceHistory {
+  id        String   @id @default(cuid())
+  assetId   String
+  priceUsd  Decimal  @db.Decimal(36, 8)
+  timestamp DateTime
+
+  asset Asset @relation(fields: [assetId], references: [id])
+
+  @@unique([assetId, timestamp])
+  @@index([assetId, timestamp(sort: Desc)])
+  @@map("price_history")
+}
+
+// =============================================================================
+// PORTFOLIO SNAPSHOT — Photo de la valeur du portfolio dans le temps
+// Utilisé pour générer le graphique de performance
+// =============================================================================
+
+model PortfolioSnapshot {
+  id            String   @id @default(cuid())
+  portfolioId   String
+  totalValueUsd Decimal  @db.Decimal(36, 8)
+  snapshotDate  DateTime
+
+  portfolio Portfolio @relation(fields: [portfolioId], references: [id], onDelete: Cascade)
+
+  @@unique([portfolioId, snapshotDate])
+  @@index([portfolioId, snapshotDate(sort: Desc)])
+  @@map("portfolio_snapshots")
+}

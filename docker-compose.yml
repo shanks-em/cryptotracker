@@ -1,0 +1,105 @@
+# =============================================================================
+# CryptoTracker — Docker Compose
+# Services : PostgreSQL · Redis · Backend NestJS · Frontend Next.js
+# =============================================================================
+
+version: '3.9'
+
+services:
+
+  # ─── PostgreSQL ─────────────────────────────────────────────
+  postgres:
+    image: postgres:16-alpine
+    container_name: cryptotracker-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER:     ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB:       ${POSTGRES_DB:-cryptotracker}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    ports:
+      - '5433:5432'
+    healthcheck:
+      test:     ['CMD-SHELL', 'pg_isready -U ${POSTGRES_USER:-postgres}']
+      interval: 10s
+      timeout:  5s
+      retries:  5
+    networks:
+      - cryptotracker
+
+  # ─── Redis ──────────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    container_name: cryptotracker-redis
+    restart: unless-stopped
+    command: redis-server --appendonly yes --requirepass ${REDIS_PASSWORD:-redis_password}
+    volumes:
+      - redis_data:/data
+    ports:
+      - '6379:6379'
+    healthcheck:
+      test:     ['CMD', 'redis-cli', '--no-auth-warning', '-a', '${REDIS_PASSWORD:-redis_password}', 'ping']
+      interval: 10s
+      timeout:  5s
+      retries:  5
+    networks:
+      - cryptotracker
+
+  # ─── Backend NestJS ─────────────────────────────────────────
+  backend:
+    build:
+      context:    ./backend
+      dockerfile: Dockerfile
+    container_name: cryptotracker-backend
+    restart: unless-stopped
+    environment:
+      NODE_ENV:          production
+      PORT:              4000
+      DATABASE_URL:      postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-cryptotracker}
+      REDIS_HOST:        redis
+      REDIS_PORT:        6379
+      REDIS_PASSWORD:    ${REDIS_PASSWORD:-redis_password}
+      JWT_SECRET:        ${JWT_SECRET}
+      JWT_EXPIRES_IN:    ${JWT_EXPIRES_IN:-15m}
+      JWT_REFRESH_SECRET:     ${JWT_REFRESH_SECRET}
+      JWT_REFRESH_EXPIRES_IN: ${JWT_REFRESH_EXPIRES_IN:-7d}
+      ENCRYPTION_KEY:    ${ENCRYPTION_KEY}
+      COINGECKO_API_URL: https://api.coingecko.com/api/v3
+      COINGECKO_API_KEY: ${COINGECKO_API_KEY:-}
+      FRONTEND_URL:      ${FRONTEND_URL:-http://localhost:3000}
+    ports:
+      - '4000:4000'
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - cryptotracker
+
+  # ─── Frontend Next.js ───────────────────────────────────────
+  frontend:
+    build:
+      context:    ./frontend
+      dockerfile: Dockerfile
+    container_name: cryptotracker-frontend
+    restart: unless-stopped
+    environment:
+      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:4000/api/v1}
+    ports:
+      - '3000:3000'
+    depends_on:
+      - backend
+    networks:
+      - cryptotracker
+
+# ─── Volumes persistants ──────────────────────────────────────
+volumes:
+  postgres_data:
+  redis_data:
+
+# ─── Réseau interne ───────────────────────────────────────────
+networks:
+  cryptotracker:
+    driver: bridge
